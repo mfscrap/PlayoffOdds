@@ -148,6 +148,7 @@ table.heat th.gap { width: 10px; padding: 0; }
 td.big { font-family: var(--font-display); font-weight: 700; font-size: 22px !important; background: var(--surface); }
 td.big .d { display: block; font-family: var(--font-body); font-size: 11px; font-weight: 600; line-height: 1; margin-top: -2px; }
 .d.up { color: var(--up); } .d.down { color: var(--down); }
+.d.tag { color: var(--ink-3); text-transform: uppercase; letter-spacing: .06em; font-size: 10px; }
 td.likely { background: var(--surface); font-size: 14px !important; white-space: nowrap; color: var(--ink-2); }
 td.likely b { color: var(--ink); font-weight: 700; }
 .cut td { border-top: 2px dashed var(--ink-3); }
@@ -332,7 +333,7 @@ table.scen td.ruled { background: transparent; color: var(--ink-3); font-size: 1
     <div>
       <h3>Seeding rules</h3>
       <p id="methodRules"></p>
-      <p>A 100% or 0% means it happened in every simulation, or in none. That is very likely but not a mathematical clinch.</p>
+      <p>Playoff odds show 100% or 0% only when a team has mathematically clinched or been eliminated. The page checks every possible combination of remaining results and assumes the worst tiebreak luck. A team that made it in every simulation but could still miss on paper shows ">99%".</p>
     </div>
     <div>
       <h3>Model setting</h3>
@@ -364,7 +365,6 @@ const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&
 // ── History ────────────────────────────────────────────────────────────────
 const scores = teams.map(() => []);
 const baseWins = new Float64Array(T), basePF = new Float64Array(T);
-const h2h = Array.from({ length: T }, () => new Float64Array(T)); // h2h[i][j] = wins of i over j
 const projErr = [];
 for (const w of D.weeks) {
   if (w.status !== 'final') continue;
@@ -374,9 +374,9 @@ for (const w of D.weeks) {
     basePF[a] += g.aScore; basePF[b] += g.bScore;
     if (g.aProj) projErr.push(g.aScore - g.aProj);
     if (g.bProj) projErr.push(g.bScore - g.bProj);
-    if (g.aScore > g.bScore) { baseWins[a]++; h2h[a][b]++; }
-    else if (g.bScore > g.aScore) { baseWins[b]++; h2h[b][a]++; }
-    else { baseWins[a] += .5; baseWins[b] += .5; h2h[a][b] += .5; h2h[b][a] += .5; }
+    if (g.aScore > g.bScore) baseWins[a]++;
+    else if (g.bScore > g.aScore) baseWins[b]++;
+    else { baseWins[a] += .5; baseWins[b] += .5; }
   }
 }
 const mean = (a) => a.reduce((x, y) => x + y, 0) / a.length;
@@ -435,8 +435,6 @@ function simulate(pins, n) {
   const ranks = new Uint8Array(n * T);
   const wins = new Float64Array(T), pf = new Float64Array(T);
   const order = new Array(T);
-  const inG = new Uint8Array(T);
-  const pct = new Float64Array(T);
 
   for (let s = 0; s < n; s++) {
     wins.set(baseWins); pf.set(basePF);
@@ -450,45 +448,64 @@ function simulate(pins, n) {
       pf[g.a] += sa; pf[g.b] += sb;
       if (sa > sb) { wins[g.a]++; mask |= (1 << gi); } else wins[g.b]++;
     }
+    // Seed by record; teams tied on record are ordered by total points for (league tiebreaker).
     for (let i = 0; i < T; i++) order[i] = i;
-    order.sort((x, y) => wins[y] - wins[x]);
-    // Break ties: head-to-head win% among the tied teams, then points for.
-    for (let i = 0; i < T;) {
-      let j = i + 1;
-      while (j < T && wins[order[j]] === wins[order[i]]) j++;
-      if (j - i > 1) {
-        const grp = order.slice(i, j);
-        for (const t of grp) inG[t] = 1;
-        for (const t of grp) {
-          let w = 0, gp = 0;
-          for (const u of grp) if (u !== t) { w += h2h[t][u]; gp += h2h[t][u] + h2h[u][t]; }
-          for (let gi = 0; gi < G; gi++) {
-            const g = games[gi];
-            if ((g.a === t && inG[g.b]) || (g.b === t && inG[g.a])) {
-              gp++; const aWon = (mask >> gi) & 1;
-              if ((g.a === t) === !!aWon) w++;
-            }
-          }
-          pct[t] = gp ? w / gp : 0.5;
-        }
-        for (const t of grp) inG[t] = 0;
-        grp.sort((x, y) => pct[y] - pct[x] || pf[y] - pf[x]);
-        for (let k = 0; k < grp.length; k++) order[i + k] = grp[k];
-      }
-      i = j;
-    }
+    order.sort((x, y) => wins[y] - wins[x] || pf[y] - pf[x]);
     masks[s] = mask;
     const off = s * T;
     for (let r = 0; r < T; r++) ranks[off + order[r]] = r + 1;
   }
-  // Summaries
-  const dist = Array.from({ length: T }, () => new Float64Array(T + 1));
-  for (let s = 0; s < n; s++) for (let t = 0; t < T; t++) dist[t][ranks[s * T + t]]++;
+  // Summaries — tally integer counts first so "every sim" is exactly 1, not a float sum like 0.9999999999999999.
+  const counts = Array.from({ length: T }, () => new Uint32Array(T + 1));
+  for (let s = 0; s < n; s++) for (let t = 0; t < T; t++) counts[t][ranks[s * T + t]]++;
+  const dist = counts.map((c) => Array.from(c, (v) => v / n));
+  const inCount = counts.map((c) => { let k = 0; for (let r = 1; r <= P; r++) k += c[r]; return k; });
+  const playoff = inCount.map((k) => k / n);
+  const out = inCount.map((k) => (n - k) / n);
   const expRank = new Float64Array(T);
-  for (let t = 0; t < T; t++) { for (let r = 1; r <= T; r++) { dist[t][r] /= n; expRank[t] += r * dist[t][r]; } }
-  const playoff = dist.map((d) => d.slice(1, P + 1).reduce((a, b) => a + b, 0));
-  return { n, masks, ranks, dist, expRank, playoff };
+  for (let t = 0; t < T; t++) for (let r = 1; r <= T; r++) expRank[t] += r * dist[t][r];
+  return { n, masks, ranks, dist, expRank, playoff, out, exact: exactStatus(pins) };
 }
+
+// Exact clinch / elimination check over every win-loss combination of the remaining games (consistent with picks).
+// Ties are resolved against the team for "clinched" and in its favor for "eliminated", so both labels are guaranteed
+// whatever points-for ends up being. Returns null when there are too many games left to enumerate.
+function exactStatus(pins) {
+  if (G > 20) return null;
+  const clinched = new Array(T).fill(true), eliminated = new Array(T).fill(true);
+  const wins = new Float64Array(T);
+  for (let m = 0; m < (1 << G); m++) {
+    let ok = true;
+    for (let gi = 0; gi < G && ok; gi++) {
+      const aWon = (m >> gi) & 1;
+      if ((pins[gi] === 1 && !aWon) || (pins[gi] === 2 && aWon)) ok = false;
+    }
+    if (!ok) continue;
+    wins.set(baseWins);
+    for (let gi = 0; gi < G; gi++) wins[(m >> gi) & 1 ? games[gi].a : games[gi].b]++;
+    for (let t = 0; t < T; t++) {
+      let ahead = 0, tied = 0;
+      for (let u = 0; u < T; u++) if (u !== t) { if (wins[u] > wins[t]) ahead++; else if (wins[u] === wins[t]) tied++; }
+      if (ahead + tied >= P) clinched[t] = false;   // could finish outside the top P
+      if (ahead < P) eliminated[t] = false;         // could finish inside the top P
+    }
+  }
+  return { clinched, eliminated };
+}
+const isClinched = (run, t) => !!run.exact && run.exact.clinched[t];
+const isEliminated = (run, t) => !!run.exact && run.exact.eliminated[t];
+// Playoff odds as displayed: 100% / 0% only when mathematically settled; otherwise never round to a certainty.
+function playoffTxt(run, t) {
+  if (isClinched(run, t)) return '100%';
+  if (isEliminated(run, t)) return '0%';
+  const p = run.playoff[t];
+  if (run.exact && p >= 0.995) return '>99%';
+  if (run.exact && p < 0.005) return '<1%';
+  return pctTxt(p);
+}
+// Out-column share: a team that isn't clinched keeps a sliver so the cell reads "<1%" instead of blank.
+const outShare = (run, t) => (isClinched(run, t) ? 0 : isEliminated(run, t) ? 1 : run.exact ? Math.min(Math.max(run.out[t], 1e-9), 1 - 1e-9) : run.out[t]);
+const statusTag = (run, t) => (isClinched(run, t) ? 'Clinched' : isEliminated(run, t) ? 'Eliminated' : '');
 
 // Outcome helpers over a run
 const won = (run, s, gi, t) => (((run.masks[s] >> gi) & 1) === 1) === (games[gi].a === t);
@@ -543,7 +560,7 @@ function renderHeader() {
   $('pulled').innerHTML = `Yahoo data pulled <b>${d.toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}</b>`;
   $('leagueLink').href = L.url;
   $('methodSims').textContent = `The page plays out the remaining ${G} games ${N_SIMS.toLocaleString()} times in your browser. A team's odds are the share of those seasons in which it lands at each seed.`;
-  $('methodRules').textContent = `The top ${P} records make the playoffs (${L.playoffsText}). Teams tied on record are ordered by head-to-head record against each other (Yahoo's "${L.tiebreaker}"), then by points for.`;
+  $('methodRules').textContent = `The top ${P} records make the playoffs (${L.playoffsText}). Teams tied on record are ordered by total points for over the regular season. Points for includes the simulated scores for the remaining weeks.`;
   let fav = 0, n = 0;
   for (const w of D.weeks) if (w.status === 'final') for (const g of w.games) { if (g.aProj && g.bProj) { n++; if ((g.aProj > g.bProj) === (g.aScore > g.bScore)) fav++; } }
   $('calib').textContent = `This season Yahoo's projected favorite won ${fav} of ${n} games (${Math.round(fav / n * 100)}%), and projections missed actual scores by about ${residSD.toFixed(0)} points per team. Even a heavy favorite loses often, so most single games sit near a coin flip.`;
@@ -589,17 +606,22 @@ function renderOdds() {
     <tr><th class="l">Team</th><th>Playoffs</th><th>Likeliest</th><th class="gap"></th>${seeds.map((s) => `<th>No. ${s}</th>`).join('')}<th class="gap"></th><th><b>Out</b></th></tr></thead><tbody>`;
   order.forEach((t, row) => {
     if (row === P) h += `<tr class="cutline"><td colspan="${P + 6}"><div><span>Playoff line</span></div></td></tr>`;
-    const d = cur.dist[t], out = 1 - cur.playoff[t];
-    let best = 0, bestP = out;
+    const d = cur.dist[t], out = outShare(cur, t);
+    let best = 0, bestP = cur.out[t];
     for (let r = 1; r <= P; r++) if (d[r] > bestP) { best = r; bestP = d[r]; }
     const delta = pinned ? Math.round((cur.playoff[t] - base.playoff[t]) * 100) : 0;
-    const dl = delta ? `<span class="d ${delta > 0 ? 'up' : 'down'}">${delta > 0 ? '▲' : '▼'} ${Math.abs(delta)} pts</span>` : '';
+    const tag = statusTag(cur, t);
+    const dl = tag ? `<span class="d tag">${tag}</span>`
+      : delta ? `<span class="d ${delta > 0 ? 'up' : 'down'}">${delta > 0 ? '▲' : '▼'} ${Math.abs(delta)} pts</span>` : '';
+    const bigTip = isClinched(cur, t) ? `${teams[t].name} has clinched a playoff spot`
+      : isEliminated(cur, t) ? `${teams[t].name} has been eliminated`
+      : `${teams[t].name} makes the playoffs in ${playoffTxt(cur, t)} of simulations${pinned ? ` (${playoffTxt(base, t)} before your picks)` : ''}`;
     h += `<tr class="trow${state.team === t ? ' sel' : ''}" data-team="${t}">
       <td class="team"><div class="tcell"><span class="rk">${teams[t].rank}</span>${logo(t)}<div style="min-width:0"><div class="nm">${esc(teams[t].name)}</div><div class="sub">${rec(t)} · ${teams[t].pf.toFixed(0)} PF</div></div></div></td>
-      <td class="big num" data-tip="${esc(teams[t].name)} makes the playoffs in ${pctTxt(cur.playoff[t])} of simulations${pinned ? ` (${pctTxt(base.playoff[t])} before your picks)` : ''}">${pctTxt(cur.playoff[t])}${dl}</td>
+      <td class="big num" data-tip="${esc(bigTip)}">${playoffTxt(cur, t)}${dl}</td>
       <td class="likely"><b>${seedName(best)}</b> · ${fmtPct(bestP) || '0%'}</td><td class="gap"></td>
       ${seeds.map((s) => heatCell(d[s], `${teams[t].name} finishes No. ${s} in ${pctTxt(d[s])} of simulations`)).join('')}
-      <td class="gap"></td>${heatCell(out, `${teams[t].name} misses the playoffs in ${pctTxt(out)} of simulations`, 'o')}</tr>`;
+      <td class="gap"></td>${heatCell(out, isEliminated(cur, t) ? `${teams[t].name} has been eliminated` : `${teams[t].name} misses the playoffs in ${pctTxt(cur.out[t])} of simulations${cur.out[t] === 0 && !isClinched(cur, t) ? ', but can still miss mathematically' : ''}`, 'o')}</tr>`;
   });
   $('oddsTable').innerHTML = h + '</tbody>';
   $('oddsLede').textContent = pinned
@@ -613,10 +635,11 @@ function renderTeamHead() {
   $('teamSel').innerHTML = teams.map((tm, i) => `<option value="${i}"${i === t ? ' selected' : ''}>${esc(tm.name)}</option>`).join('');
   $('who').innerHTML = `${logo(t, 'lg')}<div><div class="eyebrow">${ord(teams[t].rank)} place · ${rec(t)}</div><h2>${esc(teams[t].name)}</h2></div>`;
   const d = cur.dist[t];
-  let best = 0, bestP = 1 - cur.playoff[t];
+  let best = 0, bestP = cur.out[t];
   for (let r = 1; r <= P; r++) if (d[r] > bestP) { best = r; bestP = d[r]; }
+  const tag = statusTag(cur, t);
   $('teamStats').innerHTML = `
-    <div class="stat"><span class="v num">${pctTxt(cur.playoff[t])}</span><span class="k">Make playoffs</span></div>
+    <div class="stat"><span class="v num">${playoffTxt(cur, t)}</span><span class="k">${tag ? tag : 'Make playoffs'}</span></div>
     <div class="stat"><span class="v">${seedName(best)}</span><span class="k">Likeliest finish</span></div>
     <div class="stat"><span class="v num">${teams[t].pf.toFixed(0)}</span><span class="k">Points for</span></div>`;
 }
